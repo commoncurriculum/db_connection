@@ -94,8 +94,8 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 0}
+                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 1},
+                 %{source: {:proxy, _}, ready_conn_count: 0, checked_out_conn_count: 1}
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -103,8 +103,8 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 1}
+                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 1},
+                 %{source: {:proxy, _}, ready_conn_count: 1, checked_out_conn_count: 0}
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -112,7 +112,7 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 1}
+                 %{source: {:pool, _}, ready_conn_count: 1, checked_out_conn_count: 0}
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 

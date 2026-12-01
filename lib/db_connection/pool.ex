@@ -5,6 +5,7 @@ defmodule DBConnection.Pool do
   @type connection_metrics :: %{
           source: {:pool | :proxy, pid()},
           ready_conn_count: non_neg_integer(),
+          checked_out_conn_count: non_neg_integer(),
           checkout_queue_length: non_neg_integer()
         }
 

@@ -202,6 +202,12 @@ defmodule DBConnection.Ownership.Proxy do
         else
           1
         end,
+      checked_out_conn_count:
+        if is_nil(client) do
+          0
+        else
+          1
+        end,
       checkout_queue_length: :queue.len(queue)
     }
 

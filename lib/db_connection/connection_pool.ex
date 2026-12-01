@@ -19,6 +19,7 @@ defmodule DBConnection.ConnectionPool do
   @idle_interval 1000
   @time_unit 1000
   @watcher_ref {__MODULE__, :watcher_ref}
+  @checked_out {__MODULE__, :checked_out}
 
   @doc false
   def start_link({mod, %DBConnection.SensitiveData{data: opts}}) do
@@ -57,6 +58,7 @@ defmodule DBConnection.ConnectionPool do
     )
 
     queue = :ets.new(__MODULE__.Queue, [:protected, :ordered_set, decentralized_counters: true])
+    Process.put(@checked_out, :ets.new(__MODULE__.CheckedOut, [:protected, :set]))
 
     max_lifetime =
       case Keyword.fetch(opts, :max_lifetime) do
@@ -111,6 +113,7 @@ defmodule DBConnection.ConnectionPool do
     metrics = %{
       source: {:pool, self()},
       ready_conn_count: ready_conn_count,
+      checked_out_conn_count: :ets.info(Process.get(@checked_out), :size),
       checkout_queue_length: checkout_queue_length
     }
 
@@ -147,7 +150,7 @@ defmodule DBConnection.ConnectionPool do
       ) do
     case :ets.first(queue) do
       {queued_in_native, holder} = key ->
-        Holder.handle_checkout(holder, from, queue, queued_in_native) and :ets.delete(queue, key)
+        handle_checkout(holder, from, queue, queued_in_native) and :ets.delete(queue, key)
         {:noreply, ready}
 
       :"$end_of_table" ->
@@ -156,6 +159,7 @@ defmodule DBConnection.ConnectionPool do
   end
 
   def handle_info({:"ETS-TRANSFER", holder, pid, queue}, {_, queue, _, _} = data) do
+    checked_in(holder)
     message = "client #{Util.inspect_pid(pid)} exited"
     err = DBConnection.ConnectionError.exception(message: message, severity: :info)
     Holder.handle_disconnect(holder, err)
@@ -163,6 +167,8 @@ defmodule DBConnection.ConnectionPool do
   end
 
   def handle_info({:"ETS-TRANSFER", holder, _, {msg, queue, extra}}, {_, queue, _, ts} = data) do
+    checked_in(holder)
+
     case msg do
       :checkin ->
         owner = self()
@@ -194,6 +200,8 @@ defmodule DBConnection.ConnectionPool do
   def handle_info({:timeout, deadline, {queue, holder, pid, len}}, {_, queue, _, _} = data) do
     # Check that timeout refers to current holder (and not previous)
     if Holder.handle_deadline(holder, deadline) do
+      checked_in(holder)
+
       message =
         "client #{Util.inspect_pid(pid)} timed out because " <>
           "it queued and checked out the connection for longer than #{len}ms"
@@ -371,7 +379,7 @@ defmodule DBConnection.ConnectionPool do
   end
 
   defp go(delay, from, time, holder, queue, %{delay: min} = codel, ts) do
-    case Holder.handle_checkout(holder, from, queue, 0) do
+    case handle_checkout(holder, from, queue, 0) do
       true when delay < min ->
         {:busy, queue, %{codel | delay: delay}, ts}
 
@@ -381,6 +389,15 @@ defmodule DBConnection.ConnectionPool do
       false ->
         dequeue(time, holder, queue, codel, ts)
     end
+  end
+
+  defp handle_checkout(holder, from, queue, checkin_time) do
+    Holder.handle_checkout(holder, from, queue, checkin_time) and
+      :ets.insert(Process.get(@checked_out), {holder})
+  end
+
+  defp checked_in(holder) do
+    :ets.delete(Process.get(@checked_out), holder)
   end
 
   defp drop(delay, from) do

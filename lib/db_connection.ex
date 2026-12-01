@@ -389,7 +389,19 @@ defmodule DBConnection do
   """
   @callback discard(err :: Exception.t(), state :: any) :: :ok
 
-  @optional_callbacks discard: 2
+  @doc """
+  Called in the connection process with a message it received while the
+  connection waits in the pool, such as `{:tcp_closed, socket}` for a socket
+  the adapter left in active mode. `state` is the state the connection process
+  last put in the pool; clients may have used and changed it since. Return `:ok` to
+  ignore the message, or `{:disconnect, exception}` to disconnect and
+  reconnect. The connection only disconnects if it is still waiting in the
+  pool; a client that already has it sees the failure on its next callback.
+  Optional: without it, the message is logged and dropped.
+  """
+  @callback handle_info(msg :: term, state :: any) :: :ok | {:disconnect, Exception.t()}
+
+  @optional_callbacks discard: 2, handle_info: 2
 
   @connection_module_key :connection_module
   @pool_identity_key :db_connection_pool_identity

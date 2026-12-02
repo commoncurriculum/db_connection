@@ -459,8 +459,7 @@ defmodule TestOwnershipMetrics do
       assert Enum.all?(proxies, checking_out?)
     end)
 
-    read =
-      Task.async(fn -> DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership) end)
+    read = Task.async(fn -> P.get_connection_metrics(pool, pool: DBConnection.Ownership) end)
 
     assert {:ok, rows} = Task.yield(read, 1_000)
 

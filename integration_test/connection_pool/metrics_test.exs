@@ -453,4 +453,39 @@ defmodule TestPoolMetrics do
                DBConnection.get_connection_metrics(pool, pool: DBConnection.ConnectionPool)
     end)
   end
+
+  test "a read naming DBConnection.Ownership as the pool reads the connection pool" do
+    stack = [
+      {:ok, :state},
+      fn _, _, _, _ ->
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    ref = Process.monitor(pool)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert {:ok, %Q{}, %R{}} = P.execute(pool, %Q{}, [:client])
+      end)
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 0, checked_out_conn_count: 1}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+
+    send(query, :continue)
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+
+    refute_received {:DOWN, ^ref, _, _, _}
+  end
 end

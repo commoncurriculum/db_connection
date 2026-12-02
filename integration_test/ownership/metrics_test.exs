@@ -504,7 +504,9 @@ defmodule TestOwnershipMetrics do
         parent: self(),
         ownership_mode: :auto,
         pool_size: pool_size,
-        idle_interval: 60_000
+        idle_interval: 60_000,
+        queue_target: 5_000,
+        queue_interval: 5_000
       )
 
     poll(fn ->
@@ -519,10 +521,7 @@ defmodule TestOwnershipMetrics do
 
           for _ <- 1..queries do
             assert {:ok, %Q{}, %R{}} =
-                     P.execute(pool, %Q{}, [:client],
-                       pool: DBConnection.Ownership,
-                       queue_target: 5_000
-                     )
+                     P.execute(pool, %Q{}, [:client], pool: DBConnection.Ownership)
 
             assert :ok = DBConnection.Ownership.ownership_checkin(pool, [])
           end

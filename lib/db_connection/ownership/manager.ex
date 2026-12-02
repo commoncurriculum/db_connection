@@ -63,19 +63,7 @@ defmodule DBConnection.Ownership.Manager do
 
   @spec get_connection_metrics(GenServer.server()) :: [DBConnection.Pool.connection_metrics()]
   def get_connection_metrics(manager) do
-    {pool, proxies} = GenServer.call(manager, :connection_metrics_sources, :infinity)
-
-    {pool_metrics, connected_proxies} =
-      DBConnection.ConnectionPool.get_connection_metrics(pool, Map.keys(proxies))
-
-    connected_proxies = MapSet.new(connected_proxies)
-
-    proxy_metrics =
-      for {proxy, metrics} <- proxies do
-        Proxy.connection_metrics(proxy, metrics, MapSet.member?(connected_proxies, proxy))
-      end
-
-    [pool_metrics | proxy_metrics]
+    GenServer.call(manager, :get_connection_metrics, :infinity)
   end
 
   ## Callbacks
@@ -102,11 +90,9 @@ defmodule DBConnection.Ownership.Manager do
     # We can only start the connection pool directly because
     # neither the pool's GenServer nor the manager trap exits.
     # Otherwise we would need a supervisor plus a watcher process.
-    pool_opts = Keyword.delete(pool_opts, :pool)
+    pool_opts = Keyword.put(pool_opts, :pool, DBConnection.Ownership)
     sensitive_opts = %DBConnection.SensitiveData{data: pool_opts}
-
-    {:ok, pool} =
-      DBConnection.ConnectionPool.start_link({module, sensitive_opts}, pool_init_event: false)
+    {:ok, pool} = DBConnection.ConnectionPool.start_link({module, sensitive_opts})
 
     log = Keyword.get(pool_opts, :ownership_log, nil)
     mode = Keyword.get(pool_opts, :ownership_mode, :auto)
@@ -132,9 +118,17 @@ defmodule DBConnection.Ownership.Manager do
   end
 
   @impl true
-  def handle_call(:connection_metrics_sources, _from, %{pool: pool, owners: owners} = state) do
+  def handle_call(:get_connection_metrics, _from, %{pool: pool, owners: owners} = state) do
+    {pool_metrics, checked_out} = DBConnection.ConnectionPool.connection_metrics(pool)
     proxies = Map.new(owners, fn {_, {proxy, _, _, metrics}} -> {proxy, metrics} end)
-    {:reply, {pool, proxies}, state}
+    {connected, clients} = Enum.split_with(checked_out, &Map.has_key?(proxies, &1))
+
+    proxy_metrics =
+      for {proxy, metrics} <- proxies do
+        Proxy.connection_metrics(proxy, metrics, proxy in connected)
+      end
+
+    {:reply, [%{pool_metrics | checked_out_conn_count: length(clients)} | proxy_metrics], state}
   end
 
   def handle_call(:pool, _from, %{pool: pool} = state) do

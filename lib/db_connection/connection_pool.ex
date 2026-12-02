@@ -21,9 +21,8 @@ defmodule DBConnection.ConnectionPool do
   @watcher_ref {__MODULE__, :watcher_ref}
 
   @doc false
-  def start_link({mod, %DBConnection.SensitiveData{data: opts}}, start_opts \\ []) do
-    pool_init_event? = Keyword.get(start_opts, :pool_init_event, true)
-    GenServer.start_link(__MODULE__, {mod, opts, pool_init_event?}, start_opts(opts))
+  def start_link({mod, %DBConnection.SensitiveData{data: opts}}) do
+    GenServer.start_link(__MODULE__, {mod, opts}, start_opts(opts))
   end
 
   @doc false
@@ -41,23 +40,23 @@ defmodule DBConnection.ConnectionPool do
   @doc false
   @impl DBConnection.Pool
   def get_connection_metrics(pool) do
-    {metrics, _connected_proxies} = get_connection_metrics(pool, [])
-    [metrics]
+    GenServer.call(pool, :get_connection_metrics, :infinity)
   end
 
   @doc false
-  def get_connection_metrics(pool, proxies) do
-    holders = pool |> GenServer.whereis() |> Holder.holders()
-    GenServer.call(pool, {:get_connection_metrics, holders, proxies}, :infinity)
+  @spec connection_metrics(GenServer.server()) ::
+          {DBConnection.Pool.connection_metrics(), checked_out_owners :: [pid]}
+  def connection_metrics(pool) do
+    GenServer.call(pool, :connection_metrics, :infinity)
   end
 
   ## GenServer api
 
   @impl GenServer
-  def init({mod, opts, pool_init_event?}) do
+  def init({mod, opts}) do
     Process.flag(:trap_exit, true)
     DBConnection.register_as_pool(mod, opts[:label])
-    if pool_init_event?, do: DBConnection.emit_pool_init(__MODULE__, mod, opts)
+    DBConnection.emit_pool_init(__MODULE__, mod, opts)
 
     queue = :ets.new(__MODULE__.Queue, [:protected, :ordered_set, decentralized_counters: true])
 
@@ -101,8 +100,13 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
-  def handle_call({:get_connection_metrics, holders, proxies}, _from, state) do
-    {:reply, connection_metrics(holders, proxies, state), state}
+  def handle_call(:get_connection_metrics, _from, state) do
+    {metrics, _checked_out_owners} = pool_metrics(state)
+    {:reply, [metrics], state}
+  end
+
+  def handle_call(:connection_metrics, _from, state) do
+    {:reply, pool_metrics(state), state}
   end
 
   def handle_call({:disconnect_all, interval}, _from, {type, queue, codel, ts}) do
@@ -239,7 +243,7 @@ defmodule DBConnection.ConnectionPool do
     :ok
   end
 
-  defp connection_metrics(holders, proxies, {status, queue, _, _}) do
+  defp pool_metrics({status, queue, _, _}) do
     {ready_conn_count, checkout_queue_length} =
       case status do
         :busy ->
@@ -250,19 +254,16 @@ defmodule DBConnection.ConnectionPool do
           {Enum.count(ready, &Holder.connection_alive?/1), 0}
       end
 
-    proxies = MapSet.new(proxies)
-
-    {connected_proxies, clients} =
-      Enum.split_with(Holder.checked_out_clients(holders), &MapSet.member?(proxies, &1))
+    checked_out_owners = Holder.checked_out_owners(self())
 
     metrics = %{
       source: {:pool, self()},
       ready_conn_count: ready_conn_count,
-      checked_out_conn_count: length(clients),
+      checked_out_conn_count: length(checked_out_owners),
       checkout_queue_length: checkout_queue_length
     }
 
-    {metrics, connected_proxies}
+    {metrics, checked_out_owners}
   end
 
   defp drop_idle(past_in_native, limit, status, queue, codel, ts) do

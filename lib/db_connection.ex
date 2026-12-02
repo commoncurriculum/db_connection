@@ -1400,16 +1400,18 @@ defmodule DBConnection do
 
   @doc false
   def emit_pool_init(pool_module, conn_module, opts) do
-    :telemetry.execute(
-      [:db_connection, :pool, :init],
-      %{pool_size: Keyword.get(opts, :pool_size, 1)},
-      %{
-        pool: self(),
-        pool_module: pool_module,
-        label: opts[:label],
-        connection_module: conn_module
-      }
-    )
+    if Keyword.get(opts, :pool, DBConnection.ConnectionPool) == pool_module do
+      :telemetry.execute(
+        [:db_connection, :pool, :init],
+        %{pool_size: Keyword.get(opts, :pool_size, 1)},
+        %{
+          pool: self(),
+          pool_module: pool_module,
+          label: opts[:label],
+          connection_module: conn_module
+        }
+      )
+    end
   end
 
   @doc """

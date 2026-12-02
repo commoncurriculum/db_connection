@@ -247,6 +247,25 @@ defmodule DBConnection.Holder do
     ArgumentError -> false
   end
 
+  @spec holders(pid | nil) :: [t]
+  def holders(pool) do
+    for holder <- :ets.all(),
+        :ets.info(holder, :name) == __MODULE__,
+        :ets.info(holder, :heir) == pool,
+        do: holder
+  end
+
+  @spec checked_out_clients([t]) :: [pid]
+  def checked_out_clients(holders) do
+    pool = self()
+
+    for holder <- holders,
+        client = :ets.info(holder, :owner),
+        is_pid(client) and client != pool,
+        connection_alive?(holder),
+        do: client
+  end
+
   @spec handle_deadline(t, reference) :: boolean
   def handle_deadline(holder, deadline) do
     :ets.lookup_element(holder, :conn, conn(:deadline) + 1)

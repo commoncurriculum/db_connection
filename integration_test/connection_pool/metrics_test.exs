@@ -8,13 +8,7 @@ defmodule TestPoolMetrics do
   alias TestQuery, as: Q
   alias TestResult, as: R
 
-  defp checked_out_entries(pool) do
-    {:dictionary, dictionary} = Process.info(pool, :dictionary)
-    {_, table} = List.keyfind(dictionary, {DBConnection.ConnectionPool, :checked_out}, 0)
-    :ets.info(table, :size)
-  end
-
-  test "answers a caller that asks for metrics without uncounted clients" do
+  test "answers the metrics call without a list of proxies" do
     {:ok, agent} = A.start_link([{:ok, :state}])
     {:ok, pool} = P.start_link(agent: agent, parent: self())
 
@@ -222,6 +216,43 @@ defmodule TestPoolMetrics do
     end)
   end
 
+  test "counts only the connections checked out of itself" do
+    parent = self()
+
+    hold = fn _, _, _, _ ->
+      send(parent, :executing)
+
+      receive do
+        :continue -> {:ok, %Q{}, %R{}, :state}
+      end
+    end
+
+    {:ok, agent} = A.start_link([{:ok, :state}, {:ok, :state}, hold])
+    {:ok, busy_pool} = P.start_link(agent: agent, parent: self())
+    {:ok, idle_pool} = P.start_link(agent: agent, parent: self())
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(busy_pool)
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(idle_pool)
+    end)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert P.execute(busy_pool, %Q{}, [:client])
+      end)
+
+    assert_receive :executing
+
+    assert [%{ready_conn_count: 0, checked_out_conn_count: 1}] =
+             DBConnection.get_connection_metrics(busy_pool)
+
+    assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(idle_pool)
+
+    send(query, :continue)
+  end
+
   test "does not count a disconnected connection as checked out" do
     err = RuntimeError.exception("oops")
     parent = self()
@@ -247,8 +278,6 @@ defmodule TestPoolMetrics do
 
     assert [%{ready_conn_count: 0, checked_out_conn_count: 0}] =
              DBConnection.get_connection_metrics(pool)
-
-    assert checked_out_entries(pool) == 0
 
     send(conn, :connect)
 
@@ -290,8 +319,6 @@ defmodule TestPoolMetrics do
       assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
                DBConnection.get_connection_metrics(pool)
     end)
-
-    assert checked_out_entries(pool) == 0
   end
 
   test "stops counting a connection whose checkout times out" do
@@ -326,8 +353,6 @@ defmodule TestPoolMetrics do
       assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
                DBConnection.get_connection_metrics(pool)
     end)
-
-    assert checked_out_entries(pool) == 0
 
     send(query, :continue)
     assert_receive :done

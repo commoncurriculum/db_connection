@@ -61,10 +61,21 @@ defmodule DBConnection.Ownership.Manager do
     GenServer.call(manager, {:allow, parent, allow, passed_opts}, timeout)
   end
 
-  @spec get_connection_metrics(GenServer.server()) ::
-          {:ok, [DBConnection.Pool.connection_metrics()]} | :error
+  @spec get_connection_metrics(GenServer.server()) :: [DBConnection.Pool.connection_metrics()]
   def get_connection_metrics(manager) do
-    GenServer.call(manager, :get_connection_metrics, :infinity)
+    {pool, proxies} = GenServer.call(manager, :connection_metrics_sources, :infinity)
+
+    {pool_metrics, connected_proxies} =
+      DBConnection.ConnectionPool.get_connection_metrics(pool, Map.keys(proxies))
+
+    connected_proxies = MapSet.new(connected_proxies)
+
+    proxy_metrics =
+      for {proxy, metrics} <- proxies do
+        Proxy.connection_metrics(proxy, metrics, MapSet.member?(connected_proxies, proxy))
+      end
+
+    [pool_metrics | proxy_metrics]
   end
 
   ## Callbacks
@@ -93,7 +104,9 @@ defmodule DBConnection.Ownership.Manager do
     # Otherwise we would need a supervisor plus a watcher process.
     pool_opts = Keyword.delete(pool_opts, :pool)
     sensitive_opts = %DBConnection.SensitiveData{data: pool_opts}
-    {:ok, pool} = DBConnection.ConnectionPool.start_link({module, sensitive_opts}, false)
+
+    {:ok, pool} =
+      DBConnection.ConnectionPool.start_link({module, sensitive_opts}, pool_init_event: false)
 
     log = Keyword.get(pool_opts, :ownership_log, nil)
     mode = Keyword.get(pool_opts, :ownership_mode, :auto)
@@ -119,30 +132,9 @@ defmodule DBConnection.Ownership.Manager do
   end
 
   @impl true
-  def handle_call(:get_connection_metrics, _from, %{pool: pool, owners: owners, log: log} = state) do
-    proxies = for {_, {proxy, _, _}} <- owners, do: proxy
-    pool_metrics = DBConnection.ConnectionPool.get_connection_metrics(pool, proxies)
-
-    proxy_metrics =
-      owners
-      |> Enum.map(fn {_, {proxy, _, _}} ->
-        try do
-          GenServer.call(proxy, :get_connection_metrics)
-        catch
-          :exit, reason ->
-            if log do
-              Logger.log(
-                log,
-                "Caught :exit while calling :get_connection_metrics due to #{inspect(reason)}"
-              )
-            end
-
-            nil
-        end
-      end)
-      |> Enum.reject(&is_nil/1)
-
-    {:reply, pool_metrics ++ proxy_metrics, state}
+  def handle_call(:connection_metrics_sources, _from, %{pool: pool, owners: owners} = state) do
+    proxies = Map.new(owners, fn {_, {proxy, _, _, metrics}} -> {proxy, metrics} end)
+    {:reply, {pool, proxies}, state}
   end
 
   def handle_call(:pool, _from, %{pool: pool} = state) do
@@ -261,10 +253,12 @@ defmodule DBConnection.Ownership.Manager do
   defp proxy_checkout(state, caller, opts) do
     %{pool: pool, checkouts: checkouts, owners: owners, ets: ets, log: log, mode: mode} = state
 
+    metrics = Proxy.new_metrics()
+
     {:ok, proxy} =
       DynamicSupervisor.start_child(
         DBConnection.Ownership.Supervisor,
-        {Proxy, {caller, pool, %DBConnection.SensitiveData{data: opts}}}
+        {Proxy, {caller, pool, metrics, %DBConnection.SensitiveData{data: opts}}}
       )
 
     if log do
@@ -281,7 +275,7 @@ defmodule DBConnection.Ownership.Manager do
 
     ref = Process.monitor(proxy)
     checkouts = Map.put(checkouts, caller, {:owner, ref, proxy})
-    owners = Map.put(owners, ref, {proxy, caller, []})
+    owners = Map.put(owners, ref, {proxy, caller, [], metrics})
     ets && :ets.insert(ets, {caller, proxy})
     {proxy, %{state | checkouts: checkouts, owners: owners}}
   end
@@ -327,8 +321,8 @@ defmodule DBConnection.Ownership.Manager do
     state = put_in(state.checkouts[allow], {:allowed, ref, proxy})
 
     state =
-      update_in(state.owners[ref], fn {proxy, caller, allowed} ->
-        {proxy, caller, [allow | List.delete(allowed, allow)]}
+      update_in(state.owners[ref], fn {proxy, caller, allowed, metrics} ->
+        {proxy, caller, [allow | List.delete(allowed, allow)], metrics}
       end)
 
     ets && :ets.insert(ets, {allow, proxy})
@@ -353,8 +347,8 @@ defmodule DBConnection.Ownership.Manager do
         state = update_in(state.checkouts, &Map.delete(&1, unallow))
 
         state =
-          update_in(state.owners[old_ref], fn {proxy, caller, allowed} ->
-            {proxy, caller, List.delete(allowed, unallow)}
+          update_in(state.owners[old_ref], fn {proxy, caller, allowed, metrics} ->
+            {proxy, caller, List.delete(allowed, unallow), metrics}
           end)
 
         ets && :ets.delete(ets, unallow)
@@ -367,7 +361,7 @@ defmodule DBConnection.Ownership.Manager do
 
   defp owner_down(%{ets: ets, log: log} = state, ref) do
     case get_and_update_in(state.owners, &Map.pop(&1, ref)) do
-      {{proxy, caller, allowed}, state} ->
+      {{proxy, caller, allowed, _metrics}, state} ->
         Process.demonitor(ref, [:flush])
         entries = [caller | allowed]
 

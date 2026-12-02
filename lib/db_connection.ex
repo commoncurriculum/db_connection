@@ -682,8 +682,8 @@ defmodule DBConnection do
 
     * `:pool` - The pool's pid
 
-    * `:pool_module` - The pool's `:pool` start option, such as `DBConnection.ConnectionPool`
-      or `DBConnection.Ownership`
+    * `:pool_module` - The module to read the pool's metrics with: `DBConnection.ConnectionPool`,
+      or `DBConnection.Ownership` when the ownership manager publishes the event
 
     * `:label` - The pool's `:label` start option, or `nil`
 
@@ -1448,10 +1448,13 @@ defmodule DBConnection do
 
   A connection an ownership proxy holds is counted in the proxy's row only:
   as ready while no client uses it and as checked out while one does. A
-  connection whose process has exited is not counted. So summing a count
-  across the rows counts each connection once, except that the rows are read
-  one after another: a connection that moves between the pool and a proxy
-  meanwhile can be counted in both rows or in neither.
+  connection whose process has exited is not counted. Which connections are
+  connected, and which proxy holds each, is read from the connection pool at
+  one instant, so summing `:ready_conn_count` and `:checked_out_conn_count`
+  across the rows never exceeds the pool size. Under `DBConnection.Ownership`
+  the read does not wait on the ownership proxies: whether a proxy's client
+  is using its connection, and the proxy's `:checkout_queue_length`, are the
+  values the proxy last recorded.
   """
   @spec get_connection_metrics(conn, Keyword.t()) :: [DBConnection.Pool.connection_metrics()]
 

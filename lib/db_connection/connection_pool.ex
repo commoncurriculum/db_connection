@@ -19,11 +19,11 @@ defmodule DBConnection.ConnectionPool do
   @idle_interval 1000
   @time_unit 1000
   @watcher_ref {__MODULE__, :watcher_ref}
-  @checked_out {__MODULE__, :checked_out}
 
   @doc false
-  def start_link({mod, %DBConnection.SensitiveData{data: opts}}, emit_init_event? \\ true) do
-    GenServer.start_link(__MODULE__, {mod, opts, emit_init_event?}, start_opts(opts))
+  def start_link({mod, %DBConnection.SensitiveData{data: opts}}, start_opts \\ []) do
+    pool_init_event? = Keyword.get(start_opts, :pool_init_event, true)
+    GenServer.start_link(__MODULE__, {mod, opts, pool_init_event?}, start_opts(opts))
   end
 
   @doc false
@@ -41,24 +41,25 @@ defmodule DBConnection.ConnectionPool do
   @doc false
   @impl DBConnection.Pool
   def get_connection_metrics(pool) do
-    get_connection_metrics(pool, [])
+    {metrics, _connected_proxies} = get_connection_metrics(pool, [])
+    [metrics]
   end
 
   @doc false
-  def get_connection_metrics(pool, uncounted_clients) do
-    GenServer.call(pool, {:get_connection_metrics, uncounted_clients}, :infinity)
+  def get_connection_metrics(pool, proxies) do
+    holders = pool |> GenServer.whereis() |> Holder.holders()
+    GenServer.call(pool, {:get_connection_metrics, holders, proxies}, :infinity)
   end
 
   ## GenServer api
 
   @impl GenServer
-  def init({mod, opts, emit_init_event?}) do
+  def init({mod, opts, pool_init_event?}) do
     Process.flag(:trap_exit, true)
     DBConnection.register_as_pool(mod, opts[:label])
-    if emit_init_event?, do: DBConnection.emit_pool_init(__MODULE__, mod, opts)
+    if pool_init_event?, do: DBConnection.emit_pool_init(__MODULE__, mod, opts)
 
     queue = :ets.new(__MODULE__.Queue, [:protected, :ordered_set, decentralized_counters: true])
-    Process.put(@checked_out, :ets.new(__MODULE__.CheckedOut, [:protected, :set]))
 
     max_lifetime =
       case Keyword.fetch(opts, :max_lifetime) do
@@ -100,48 +101,13 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
-  def handle_call(:get_connection_metrics, from, state) do
-    handle_call({:get_connection_metrics, []}, from, state)
+  def handle_call(:get_connection_metrics, _from, state) do
+    {metrics, _connected_proxies} = connection_metrics(Holder.holders(self()), [], state)
+    {:reply, [metrics], state}
   end
 
-  def handle_call(
-        {:get_connection_metrics, uncounted_clients},
-        _from,
-        {status, queue, _, _} = state
-      ) do
-    {ready_conn_count, checkout_queue_length} =
-      case status do
-        :busy ->
-          {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
-
-        :ready ->
-          ready = :ets.select(queue, [{{{:_, :"$1"}}, [], [:"$1"]}])
-          {Enum.count(ready, &Holder.connection_alive?/1), 0}
-      end
-
-    uncounted_clients = MapSet.new(uncounted_clients)
-
-    checked_out_conn_count =
-      :ets.foldl(
-        fn {holder, client}, count ->
-          if MapSet.member?(uncounted_clients, client) or not Holder.connection_alive?(holder) do
-            count
-          else
-            count + 1
-          end
-        end,
-        0,
-        Process.get(@checked_out)
-      )
-
-    metrics = %{
-      source: {:pool, self()},
-      ready_conn_count: ready_conn_count,
-      checked_out_conn_count: checked_out_conn_count,
-      checkout_queue_length: checkout_queue_length
-    }
-
-    {:reply, [metrics], state}
+  def handle_call({:get_connection_metrics, holders, proxies}, _from, state) do
+    {:reply, connection_metrics(holders, proxies, state), state}
   end
 
   def handle_call({:disconnect_all, interval}, _from, {type, queue, codel, ts}) do
@@ -174,7 +140,7 @@ defmodule DBConnection.ConnectionPool do
       ) do
     case :ets.first(queue) do
       {queued_in_native, holder} = key ->
-        handle_checkout(holder, from, queue, queued_in_native) and :ets.delete(queue, key)
+        Holder.handle_checkout(holder, from, queue, queued_in_native) and :ets.delete(queue, key)
         {:noreply, ready}
 
       :"$end_of_table" ->
@@ -183,7 +149,6 @@ defmodule DBConnection.ConnectionPool do
   end
 
   def handle_info({:"ETS-TRANSFER", holder, pid, queue}, {_, queue, _, _} = data) do
-    checked_in(holder)
     message = "client #{Util.inspect_pid(pid)} exited"
     err = DBConnection.ConnectionError.exception(message: message, severity: :info)
     Holder.handle_disconnect(holder, err)
@@ -191,8 +156,6 @@ defmodule DBConnection.ConnectionPool do
   end
 
   def handle_info({:"ETS-TRANSFER", holder, _, {msg, queue, extra}}, {_, queue, _, ts} = data) do
-    checked_in(holder)
-
     case msg do
       :checkin ->
         owner = self()
@@ -224,8 +187,6 @@ defmodule DBConnection.ConnectionPool do
   def handle_info({:timeout, deadline, {queue, holder, pid, len}}, {_, queue, _, _} = data) do
     # Check that timeout refers to current holder (and not previous)
     if Holder.handle_deadline(holder, deadline) do
-      checked_in(holder)
-
       message =
         "client #{Util.inspect_pid(pid)} timed out because " <>
           "it queued and checked out the connection for longer than #{len}ms"
@@ -281,6 +242,32 @@ defmodule DBConnection.ConnectionPool do
     end
 
     :ok
+  end
+
+  defp connection_metrics(holders, proxies, {status, queue, _, _}) do
+    {ready_conn_count, checkout_queue_length} =
+      case status do
+        :busy ->
+          {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
+
+        :ready ->
+          ready = :ets.select(queue, [{{{:_, :"$1"}}, [], [:"$1"]}])
+          {Enum.count(ready, &Holder.connection_alive?/1), 0}
+      end
+
+    proxies = MapSet.new(proxies)
+
+    {connected_proxies, clients} =
+      Enum.split_with(Holder.checked_out_clients(holders), &MapSet.member?(proxies, &1))
+
+    metrics = %{
+      source: {:pool, self()},
+      ready_conn_count: ready_conn_count,
+      checked_out_conn_count: length(clients),
+      checkout_queue_length: checkout_queue_length
+    }
+
+    {metrics, connected_proxies}
   end
 
   defp drop_idle(past_in_native, limit, status, queue, codel, ts) do
@@ -403,7 +390,7 @@ defmodule DBConnection.ConnectionPool do
   end
 
   defp go(delay, from, time, holder, queue, %{delay: min} = codel, ts) do
-    case handle_checkout(holder, from, queue, 0) do
+    case Holder.handle_checkout(holder, from, queue, 0) do
       true when delay < min ->
         {:busy, queue, %{codel | delay: delay}, ts}
 
@@ -413,18 +400,6 @@ defmodule DBConnection.ConnectionPool do
       false ->
         dequeue(time, holder, queue, codel, ts)
     end
-  end
-
-  defp handle_checkout(holder, {client, _} = from, queue, checkin_time) do
-    if Holder.handle_checkout(holder, from, queue, checkin_time) do
-      :ets.insert(Process.get(@checked_out), {holder, client})
-    else
-      false
-    end
-  end
-
-  defp checked_in(holder) do
-    :ets.delete(Process.get(@checked_out), holder)
   end
 
   defp drop(delay, from) do

@@ -7,7 +7,8 @@
 * The checkout event of a checkout whose deadline passes while it waits in the queue has `timed_out: true`
 * `handle_close` gets the exception under `:raised` when describing or encoding a prepared query raised
 * Add the optional `discard/2` callback, called in the client with a state the pool can no longer receive
-* `get_connection_metrics` reports `checked_out_conn_count`, the connections handed to clients and not yet back. Its counts leave out connections whose process has exited, and count a connection an ownership proxy holds in the proxy's row only
+* `get_connection_metrics` reports `checked_out_conn_count`, the connections handed to clients and not yet back. Its counts leave out connections whose process has exited, count a connection an ownership proxy holds in the proxy's row only, and never sum to more than the pool size
+* Under `DBConnection.Ownership`, `get_connection_metrics` no longer calls the ownership proxies, so it no longer stalls the ownership manager while a proxy waits for a connection from a busy pool
 * Emit `[:db_connection, :pool, :init]` once when a pool starts, from the pool process, with the pid and the `:pool_module` to read it with `get_connection_metrics(pool, pool: pool_module)`. Under `DBConnection.Ownership` the ownership manager emits it, and the connection pool it starts does not
 * `handle_prepare` gets `prepare_then: :execute` or `prepare_then: :declare` when the query is executed, or declared as a cursor, right after it is prepared
 

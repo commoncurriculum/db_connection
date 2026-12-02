@@ -191,6 +191,19 @@ defmodule DBConnection.ConnectionPool do
     end
   end
 
+  def handle_info({:db_connection_disconnect_idle, holder, err}, {_, queue, _, _} = data) do
+    case :ets.match_object(queue, {{:_, holder}}) do
+      [{key}] ->
+        :ets.delete(queue, key)
+        Holder.handle_disconnect(holder, err)
+
+      [] ->
+        :ok
+    end
+
+    {:noreply, data}
+  end
+
   def handle_info({:timeout, deadline, {queue, holder, pid, len}}, {_, queue, _, _} = data) do
     # Check that timeout refers to current holder (and not previous)
     if Holder.handle_deadline(holder, deadline) do

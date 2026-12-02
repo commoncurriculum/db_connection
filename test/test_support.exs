@@ -114,6 +114,10 @@ defmodule TestConnection do
     TestAgent.eval(:ping, [state])
   end
 
+  def handle_info(msg, state) do
+    if Process.get(:handle_info), do: TestAgent.eval(:handle_info, [msg, state]), else: :ok
+  end
+
   def handle_begin(opts, state) do
     TestAgent.eval(:handle_begin, [opts, state])
   end

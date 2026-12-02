@@ -261,6 +261,12 @@ defmodule DBConnection.Holder do
       true
   end
 
+  @spec disconnect_idle(pid, t, Exception.t()) :: :ok
+  def disconnect_idle(pool, holder, err) do
+    send(pool, {:db_connection_disconnect_idle, holder, err})
+    :ok
+  end
+
   @spec handle_disconnect(t, Exception.t()) :: boolean
   def handle_disconnect(holder, err) do
     handle_done(holder, &DBConnection.Connection.disconnect/3, err)

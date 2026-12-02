@@ -355,12 +355,21 @@ defmodule DBConnection.Connection do
     handle_timeout(s)
   end
 
-  def handle_event(:info, msg, :no_state, %{mod: mod} = s) do
-    Logger.info(fn ->
-      [inspect(mod), ?\s, ?(, Util.inspect_pid(self()), ") missed message: " | inspect(msg)]
-    end)
+  def handle_event(:info, msg, :no_state, %{mod: mod, client: {holder, :pool}} = s) do
+    if function_exported?(mod, :handle_info, 2) do
+      case apply(mod, :handle_info, [msg, s.state]) do
+        :ok -> :ok
+        {:disconnect, err} -> Holder.disconnect_idle(s.pool, holder, err)
+      end
 
-    handle_timeout(s)
+      handle_timeout(s)
+    else
+      missed_message(msg, s)
+    end
+  end
+
+  def handle_event(:info, msg, :no_state, s) do
+    missed_message(msg, s)
   end
 
   @doc false
@@ -404,6 +413,14 @@ defmodule DBConnection.Connection do
   end
 
   ## Helpers
+
+  defp missed_message(msg, %{mod: mod} = s) do
+    Logger.info(fn ->
+      [inspect(mod), ?\s, ?(, Util.inspect_pid(self()), ") missed message: " | inspect(msg)]
+    end)
+
+    handle_timeout(s)
+  end
 
   defp maybe_sanitize_exception(e, stack, opts) do
     if Keyword.get(opts, :show_sensitive_data_on_connection_error, false) do

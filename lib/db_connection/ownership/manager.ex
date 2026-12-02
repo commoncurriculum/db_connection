@@ -92,7 +92,8 @@ defmodule DBConnection.Ownership.Manager do
     # neither the pool's GenServer nor the manager trap exits.
     # Otherwise we would need a supervisor plus a watcher process.
     pool_opts = Keyword.delete(pool_opts, :pool)
-    {:ok, pool} = DBConnection.start_link(module, pool_opts)
+    sensitive_opts = %DBConnection.SensitiveData{data: pool_opts}
+    {:ok, pool} = DBConnection.ConnectionPool.start_link({module, sensitive_opts}, false)
 
     log = Keyword.get(pool_opts, :ownership_log, nil)
     mode = Keyword.get(pool_opts, :ownership_mode, :auto)
@@ -101,6 +102,8 @@ defmodule DBConnection.Ownership.Manager do
     if label = pool_opts[:label] do
       Util.set_label({__MODULE__, label})
     end
+
+    DBConnection.emit_pool_init(DBConnection.Ownership, module, pool_opts)
 
     {:ok,
      %{

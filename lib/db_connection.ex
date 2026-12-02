@@ -668,9 +668,11 @@ defmodule DBConnection do
 
   Metadata: `:pool`, `:label` and `:connection_module`, as in the checkout event.
 
-  A `[:db_connection, :pool, :init]` event is published when a
-  `DBConnection.ConnectionPool` starts, from the pool process. A handler can keep the pool
-  to read `DBConnection.get_connection_metrics/2` from it until the pool exits.
+  A `[:db_connection, :pool, :init]` event is published once when a pool starts, from the
+  pool process. A handler can keep the pool to read its metrics with
+  `DBConnection.get_connection_metrics(pool, pool: pool_module)` until the pool exits.
+  Under `DBConnection.Ownership` the ownership manager publishes it, and the connection
+  pool the manager starts does not, so the metrics read include the ownership proxies.
 
   Measurements:
 
@@ -679,6 +681,9 @@ defmodule DBConnection do
   Metadata:
 
     * `:pool` - The pool's pid
+
+    * `:pool_module` - The pool's `:pool` start option, such as `DBConnection.ConnectionPool`
+      or `DBConnection.Ownership`
 
     * `:label` - The pool's `:label` start option, or `nil`
 
@@ -1391,6 +1396,20 @@ defmodule DBConnection do
   def register_as_pool(conn_module, label \\ nil) do
     Process.put(@connection_module_key, conn_module)
     Process.put(@pool_identity_key, {label, conn_module})
+  end
+
+  @doc false
+  def emit_pool_init(pool_module, conn_module, opts) do
+    :telemetry.execute(
+      [:db_connection, :pool, :init],
+      %{pool_size: Keyword.get(opts, :pool_size, 1)},
+      %{
+        pool: self(),
+        pool_module: pool_module,
+        label: opts[:label],
+        connection_module: conn_module
+      }
+    )
   end
 
   @doc """

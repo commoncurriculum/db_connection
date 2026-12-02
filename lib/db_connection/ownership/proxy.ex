@@ -300,7 +300,7 @@ defmodule DBConnection.Ownership.Proxy do
           done.(pool_ref, err)
 
           if keep_alive? do
-            {:noreply, %{state | holder: nil, client: nil}}
+            {:noreply, %{state | holder: nil}}
           else
             {:stop, {:shutdown, err}, state}
           end

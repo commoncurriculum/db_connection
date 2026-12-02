@@ -8,6 +8,22 @@ defmodule TestPoolMetrics do
   alias TestQuery, as: Q
   alias TestResult, as: R
 
+  defp checked_out_entries(pool) do
+    {:dictionary, dictionary} = Process.info(pool, :dictionary)
+    {_, table} = List.keyfind(dictionary, {DBConnection.ConnectionPool, :checked_out}, 0)
+    :ets.info(table, :size)
+  end
+
+  test "answers a caller that asks for metrics without uncounted clients" do
+    {:ok, agent} = A.start_link([{:ok, :state}])
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 1, checked_out_conn_count: 0}] =
+               GenServer.call(pool, :get_connection_metrics)
+    end)
+  end
+
   test "considers checkin/checkout in metrics when ready" do
     stack = [
       {:ok, :state},
@@ -232,6 +248,8 @@ defmodule TestPoolMetrics do
     assert [%{ready_conn_count: 0, checked_out_conn_count: 0}] =
              DBConnection.get_connection_metrics(pool)
 
+    assert checked_out_entries(pool) == 0
+
     send(conn, :connect)
 
     poll(fn ->
@@ -272,6 +290,8 @@ defmodule TestPoolMetrics do
       assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
                DBConnection.get_connection_metrics(pool)
     end)
+
+    assert checked_out_entries(pool) == 0
   end
 
   test "stops counting a connection whose checkout times out" do
@@ -306,6 +326,8 @@ defmodule TestPoolMetrics do
       assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
                DBConnection.get_connection_metrics(pool)
     end)
+
+    assert checked_out_entries(pool) == 0
 
     send(query, :continue)
     assert_receive :done
@@ -380,6 +402,40 @@ defmodule TestPoolMetrics do
     poll(fn ->
       assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
                DBConnection.get_connection_metrics(pool)
+    end)
+  end
+
+  test "the pool reports itself once, with DBConnection.ConnectionPool to read it" do
+    test = self()
+    label = {:connection_pool_init, make_ref()}
+
+    :telemetry.attach(
+      label,
+      [:db_connection, :pool, :init],
+      fn _, measurements, metadata, _ ->
+        if metadata.label == label, do: send(test, {:pool_init, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(label) end)
+
+    {:ok, agent} = A.start_link([{:ok, :state}])
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), label: label)
+
+    assert_receive {:pool_init, %{pool_size: 1},
+                    %{
+                      pool: ^pool,
+                      pool_module: DBConnection.ConnectionPool,
+                      label: ^label,
+                      connection_module: TestConnection
+                    }}
+
+    refute_received {:pool_init, _, _}
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 1}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.ConnectionPool)
     end)
   end
 end

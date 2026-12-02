@@ -22,8 +22,8 @@ defmodule DBConnection.ConnectionPool do
   @checked_out {__MODULE__, :checked_out}
 
   @doc false
-  def start_link({mod, %DBConnection.SensitiveData{data: opts}}) do
-    GenServer.start_link(__MODULE__, {mod, opts}, start_opts(opts))
+  def start_link({mod, %DBConnection.SensitiveData{data: opts}}, emit_init_event? \\ true) do
+    GenServer.start_link(__MODULE__, {mod, opts, emit_init_event?}, start_opts(opts))
   end
 
   @doc false
@@ -52,15 +52,10 @@ defmodule DBConnection.ConnectionPool do
   ## GenServer api
 
   @impl GenServer
-  def init({mod, opts}) do
+  def init({mod, opts, emit_init_event?}) do
     Process.flag(:trap_exit, true)
     DBConnection.register_as_pool(mod, opts[:label])
-
-    :telemetry.execute(
-      [:db_connection, :pool, :init],
-      %{pool_size: Keyword.get(opts, :pool_size, 1)},
-      %{pool: self(), label: opts[:label], connection_module: mod}
-    )
+    if emit_init_event?, do: DBConnection.emit_pool_init(__MODULE__, mod, opts)
 
     queue = :ets.new(__MODULE__.Queue, [:protected, :ordered_set, decentralized_counters: true])
     Process.put(@checked_out, :ets.new(__MODULE__.CheckedOut, [:protected, :set]))
@@ -105,6 +100,10 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
+  def handle_call(:get_connection_metrics, from, state) do
+    handle_call({:get_connection_metrics, []}, from, state)
+  end
+
   def handle_call(
         {:get_connection_metrics, uncounted_clients},
         _from,

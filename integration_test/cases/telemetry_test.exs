@@ -58,26 +58,8 @@ defmodule TelemetryTest do
 
   test "wait time covers the time spent queued for a busy connection" do
     test = self()
-    label = {:wait_time_test, make_ref()}
-
-    :telemetry.attach(
-      label,
-      [:db_connection, :pool, :init],
-      fn
-        _, _, %{label: ^label, pool: connection_pool}, _ ->
-          send(test, {:connection_pool, connection_pool})
-
-        _, _, _, _ ->
-          :ok
-      end,
-      nil
-    )
-
-    on_exit(fn -> :telemetry.detach(label) end)
-
     {:ok, agent} = A.start_link([{:ok, :state} | List.duplicate({:idle, :state}, 4)])
-    {:ok, pool} = P.start_link(agent: agent, parent: self(), label: label)
-    assert_receive {:connection_pool, connection_pool}
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
     attach(pool)
 
     {:ok, holder} =
@@ -93,19 +75,16 @@ defmodule TelemetryTest do
     assert_receive :holding
     assert_receive {[:db_connection, :checkout], _, _}
 
-    {:ok, _waiter} =
+    {:ok, waiter} =
       Task.start(fn ->
         Process.put(:agent, agent)
+        send(test, :checking_out)
         P.run(pool, fn _conn -> :ok end)
       end)
 
-    queued? = fn ->
-      connection_pool
-      |> DBConnection.ConnectionPool.get_connection_metrics()
-      |> Enum.any?(&(&1.checkout_queue_length > 0))
-    end
-
-    assert Enum.any?(1..500, fn _ -> queued?.() || (Process.sleep(1) && false) end)
+    assert_receive :checking_out
+    blocked? = fn -> Process.info(waiter, :status) == {:status, :waiting} end
+    assert Enum.any?(1..500, fn _ -> blocked?.() || (Process.sleep(1) && false) end)
     Process.sleep(50)
     send(holder, :release)
 
@@ -255,7 +234,7 @@ defmodule TelemetryTest do
                     %{pool: ^pool, label: nil, connection_module: nil, error: _, timed_out: false}}
   end
 
-  test "a starting pool reports its pid, size and label, and the pid serves its connection metrics" do
+  test "a starting pool reports itself once, with the pid and pool module that read its metrics" do
     test = self()
     id = make_ref()
     label = {:pool_init_test, id}
@@ -272,12 +251,19 @@ defmodule TelemetryTest do
     on_exit(fn -> :telemetry.detach(id) end)
 
     {:ok, agent} = A.start_link([{:ok, :state}])
-    {:ok, _pool} = P.start_link(agent: agent, parent: self(), label: label, pool_size: 1)
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), label: label, pool_size: 1)
 
     assert_receive {:pool_init, %{pool_size: 1},
-                    %{pool: pool_pid, label: ^label, connection_module: TestConnection}}
+                    %{
+                      pool: ^pool,
+                      pool_module: pool_module,
+                      label: ^label,
+                      connection_module: TestConnection
+                    }}
 
-    assert [%{source: {:pool, ^pool_pid}}] =
-             DBConnection.ConnectionPool.get_connection_metrics(pool_pid)
+    refute_received {:pool_init, _, _}
+
+    assert [%{source: {:pool, _}, ready_conn_count: _}] =
+             DBConnection.get_connection_metrics(pool, pool: pool_module)
   end
 end

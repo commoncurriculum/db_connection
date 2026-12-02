@@ -412,4 +412,43 @@ defmodule TestOwnershipMetrics do
              ] = A.record(agent)
     end
   end
+
+  test "the ownership manager reports the pool once, with DBConnection.Ownership to read it" do
+    test = self()
+    label = {:ownership_pool_init, make_ref()}
+
+    :telemetry.attach(
+      label,
+      [:db_connection, :pool, :init],
+      fn _, measurements, metadata, _ ->
+        if metadata.label == label, do: send(test, {:pool_init, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(label) end)
+
+    {:ok, agent} = A.start_link([{:ok, :state}])
+
+    {:ok, pool} =
+      P.start_link(agent: agent, parent: self(), label: label, ownership_mode: :manual)
+
+    assert_receive {:pool_init, %{pool_size: 1},
+                    %{
+                      pool: ^pool,
+                      pool_module: DBConnection.Ownership,
+                      label: ^label,
+                      connection_module: TestConnection
+                    }}
+
+    refute_received {:pool_init, _, _}
+    assert :ok = DBConnection.Ownership.ownership_checkout(pool, [])
+
+    poll(fn ->
+      assert [
+               %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 0},
+               %{source: {:proxy, _}, ready_conn_count: 1, checked_out_conn_count: 0}
+             ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+  end
 end

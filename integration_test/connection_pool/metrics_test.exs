@@ -8,16 +8,6 @@ defmodule TestPoolMetrics do
   alias TestQuery, as: Q
   alias TestResult, as: R
 
-  test "answers the metrics call without a list of proxies" do
-    {:ok, agent} = A.start_link([{:ok, :state}])
-    {:ok, pool} = P.start_link(agent: agent, parent: self())
-
-    poll(fn ->
-      assert [%{source: {:pool, ^pool}, ready_conn_count: 1, checked_out_conn_count: 0}] =
-               GenServer.call(pool, :get_connection_metrics)
-    end)
-  end
-
   test "considers checkin/checkout in metrics when ready" do
     stack = [
       {:ok, :state},

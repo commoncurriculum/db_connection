@@ -101,11 +101,6 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
-  def handle_call(:get_connection_metrics, _from, state) do
-    {metrics, _connected_proxies} = connection_metrics(Holder.holders(self()), [], state)
-    {:reply, [metrics], state}
-  end
-
   def handle_call({:get_connection_metrics, holders, proxies}, _from, state) do
     {:reply, connection_metrics(holders, proxies, state), state}
   end

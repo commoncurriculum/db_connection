@@ -238,6 +238,15 @@ defmodule DBConnection.Holder do
       end
   end
 
+  @spec connection_alive?(t | (pool_ref :: any)) :: boolean
+  def connection_alive?(pool_ref(holder: holder)), do: connection_alive?(holder)
+
+  def connection_alive?(holder) do
+    holder |> :ets.lookup_element(:conn, conn(:connection) + 1) |> Process.alive?()
+  rescue
+    ArgumentError -> false
+  end
+
   @spec handle_deadline(t, reference) :: boolean
   def handle_deadline(holder, deadline) do
     :ets.lookup_element(holder, :conn, conn(:deadline) + 1)

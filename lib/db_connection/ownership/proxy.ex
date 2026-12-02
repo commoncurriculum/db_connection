@@ -192,22 +192,21 @@ defmodule DBConnection.Ownership.Proxy do
   def handle_call(
         :get_connection_metrics,
         _,
-        %{queue: queue, holder: holder, client: client} = state
+        %{queue: queue, holder: holder, client: client, pool_ref: pool_ref} = state
       ) do
+    connected? = holder != nil and Holder.connection_alive?(pool_ref)
+
+    {ready_conn_count, checked_out_conn_count} =
+      case {connected?, client} do
+        {false, _} -> {0, 0}
+        {true, nil} -> {1, 0}
+        {true, _} -> {0, 1}
+      end
+
     connection_metrics = %{
       source: {:proxy, self()},
-      ready_conn_count:
-        if is_nil(holder) or not is_nil(client) do
-          0
-        else
-          1
-        end,
-      checked_out_conn_count:
-        if is_nil(client) do
-          0
-        else
-          1
-        end,
+      ready_conn_count: ready_conn_count,
+      checked_out_conn_count: checked_out_conn_count,
       checkout_queue_length: :queue.len(queue)
     }
 
@@ -301,7 +300,7 @@ defmodule DBConnection.Ownership.Proxy do
           done.(pool_ref, err)
 
           if keep_alive? do
-            {:noreply, %{state | holder: nil}}
+            {:noreply, %{state | holder: nil, client: nil}}
           else
             {:stop, {:shutdown, err}, state}
           end

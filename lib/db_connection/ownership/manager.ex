@@ -117,7 +117,8 @@ defmodule DBConnection.Ownership.Manager do
 
   @impl true
   def handle_call(:get_connection_metrics, _from, %{pool: pool, owners: owners, log: log} = state) do
-    pool_metrics = DBConnection.ConnectionPool.get_connection_metrics(pool)
+    proxies = for {_, {proxy, _, _}} <- owners, do: proxy
+    pool_metrics = DBConnection.ConnectionPool.get_connection_metrics(pool, proxies)
 
     proxy_metrics =
       owners

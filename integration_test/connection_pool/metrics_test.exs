@@ -310,4 +310,76 @@ defmodule TestPoolMetrics do
     send(query, :continue)
     assert_receive :done
   end
+
+  test "does not count a connection whose process exited while it was checked out" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connected, self()})
+      {:ok, :state}
+    end
+
+    stack = [
+      connect,
+      fn _, _, _, _ ->
+        send(parent, :executing)
+
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end,
+      connect
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    assert_receive {:connected, conn}
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert P.execute(pool, %Q{}, [:client])
+        send(parent, :done)
+      end)
+
+    assert_receive :executing
+    Process.exit(conn, :kill)
+    assert_receive {:connected, _}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+
+    send(query, :continue)
+    assert_receive :done
+
+    assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(pool)
+  end
+
+  test "does not count an idle connection whose process exited" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connected, self()})
+      {:ok, :state}
+    end
+
+    {:ok, agent} = A.start_link([connect, connect])
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    assert_receive {:connected, conn}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(pool)
+    end)
+
+    Process.exit(conn, :kill)
+    assert_receive {:connected, _}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+  end
 end

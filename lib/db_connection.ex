@@ -1417,6 +1417,22 @@ defmodule DBConnection do
         checkout_queue_length: non_neg_integer()
       }]
 
+  There is one row for the pool and, with `DBConnection.Ownership`, one row for
+  each ownership proxy:
+
+    * `:ready_conn_count` - connections waiting to be checked out
+
+    * `:checked_out_conn_count` - connections handed to a client and not yet
+      given back
+
+    * `:checkout_queue_length` - checkouts waiting for a connection
+
+  A connection an ownership proxy holds is counted in the proxy's row only:
+  as ready while no client uses it and as checked out while one does. A
+  connection whose process has exited is not counted. So summing a count
+  across the rows counts each connection once, except that the rows are read
+  one after another: a connection that moves between the pool and a proxy
+  meanwhile can be counted in both rows or in neither.
   """
   @spec get_connection_metrics(conn, Keyword.t()) :: [DBConnection.Pool.connection_metrics()]
 

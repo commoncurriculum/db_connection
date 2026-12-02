@@ -41,7 +41,12 @@ defmodule DBConnection.ConnectionPool do
   @doc false
   @impl DBConnection.Pool
   def get_connection_metrics(pool) do
-    GenServer.call(pool, :get_connection_metrics, :infinity)
+    get_connection_metrics(pool, [])
+  end
+
+  @doc false
+  def get_connection_metrics(pool, uncounted_clients) do
+    GenServer.call(pool, {:get_connection_metrics, uncounted_clients}, :infinity)
   end
 
   ## GenServer api
@@ -100,20 +105,40 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
-  def handle_call(:get_connection_metrics, _from, {status, queue, _, _} = state) do
+  def handle_call(
+        {:get_connection_metrics, uncounted_clients},
+        _from,
+        {status, queue, _, _} = state
+      ) do
     {ready_conn_count, checkout_queue_length} =
       case status do
         :busy ->
           {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
 
         :ready ->
-          {:ets.select_count(queue, [{{{:_, :_}}, [], [true]}]), 0}
+          ready = :ets.select(queue, [{{{:_, :"$1"}}, [], [:"$1"]}])
+          {Enum.count(ready, &Holder.connection_alive?/1), 0}
       end
+
+    uncounted_clients = MapSet.new(uncounted_clients)
+
+    checked_out_conn_count =
+      :ets.foldl(
+        fn {holder, client}, count ->
+          if MapSet.member?(uncounted_clients, client) or not Holder.connection_alive?(holder) do
+            count
+          else
+            count + 1
+          end
+        end,
+        0,
+        Process.get(@checked_out)
+      )
 
     metrics = %{
       source: {:pool, self()},
       ready_conn_count: ready_conn_count,
-      checked_out_conn_count: :ets.info(Process.get(@checked_out), :size),
+      checked_out_conn_count: checked_out_conn_count,
       checkout_queue_length: checkout_queue_length
     }
 
@@ -391,9 +416,12 @@ defmodule DBConnection.ConnectionPool do
     end
   end
 
-  defp handle_checkout(holder, from, queue, checkin_time) do
-    Holder.handle_checkout(holder, from, queue, checkin_time) and
-      :ets.insert(Process.get(@checked_out), {holder})
+  defp handle_checkout(holder, {client, _} = from, queue, checkin_time) do
+    if Holder.handle_checkout(holder, from, queue, checkin_time) do
+      :ets.insert(Process.get(@checked_out), {holder, client})
+    else
+      false
+    end
   end
 
   defp checked_in(holder) do

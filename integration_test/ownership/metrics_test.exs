@@ -26,6 +26,58 @@ defmodule TestOwnershipMetrics do
            ] = A.record(agent)
   end
 
+  test "a proxy whose client disconnected the connection holds no connection" do
+    err = RuntimeError.exception("oops")
+
+    stack = [
+      {:ok, :state},
+      {:disconnect, err, :discon},
+      :ok,
+      {:ok, :reconnected}
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), ownership_mode: :manual)
+    assert :ok = DBConnection.Ownership.ownership_checkout(pool, [])
+    assert {:error, ^err} = P.execute(pool, %Q{}, [:client], pool: DBConnection.Ownership)
+
+    poll(fn ->
+      assert [
+               %{source: {:pool, _}, ready_conn_count: 1, checked_out_conn_count: 0},
+               %{source: {:proxy, _}, ready_conn_count: 0, checked_out_conn_count: 0}
+             ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+  end
+
+  test "a proxy does not count a connection whose process exited" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connected, self()})
+      {:ok, :state}
+    end
+
+    {:ok, agent} = A.start_link([connect, connect])
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), ownership_mode: :manual)
+    assert_receive {:connected, conn}
+    assert :ok = DBConnection.Ownership.ownership_checkout(pool, [])
+
+    assert [
+             %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 0},
+             %{source: {:proxy, _}, ready_conn_count: 1, checked_out_conn_count: 0}
+           ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+
+    Process.exit(conn, :kill)
+    assert_receive {:connected, _}
+
+    poll(fn ->
+      assert [
+               %{source: {:pool, _}, ready_conn_count: 1, checked_out_conn_count: 0},
+               %{source: {:proxy, _}, ready_conn_count: 0, checked_out_conn_count: 0}
+             ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+  end
+
   with "with `:ownership_mode` = :manual" do
     setup do
       stack = [
@@ -58,8 +110,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 1}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 1,
+                   checked_out_conn_count: 0
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -94,7 +156,7 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 1},
+                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 0},
                  %{source: {:proxy, _}, ready_conn_count: 0, checked_out_conn_count: 1}
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
@@ -103,7 +165,7 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 1},
+                 %{source: {:pool, _}, ready_conn_count: 0, checked_out_conn_count: 0},
                  %{source: {:proxy, _}, ready_conn_count: 1, checked_out_conn_count: 0}
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
@@ -163,8 +225,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 0}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 1
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -199,8 +271,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 0}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 1
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -243,8 +325,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 0}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 1
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -252,8 +344,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 1, ready_conn_count: 0}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 1,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 1
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -261,8 +363,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 0}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 1
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 
@@ -270,8 +382,18 @@ defmodule TestOwnershipMetrics do
 
       poll(fn ->
         assert [
-                 %{source: {:pool, _}, checkout_queue_length: 0, ready_conn_count: 0},
-                 %{source: {:proxy, _}, checkout_queue_length: 0, ready_conn_count: 1}
+                 %{
+                   source: {:pool, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 0,
+                   checked_out_conn_count: 0
+                 },
+                 %{
+                   source: {:proxy, _},
+                   checkout_queue_length: 0,
+                   ready_conn_count: 1,
+                   checked_out_conn_count: 0
+                 }
                ] = DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
       end)
 

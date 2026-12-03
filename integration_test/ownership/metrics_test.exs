@@ -26,6 +26,33 @@ defmodule TestOwnershipMetrics do
            ] = A.record(agent)
   end
 
+  test "counts a connection the pool is pinging as ready in the pool's row" do
+    parent = self()
+
+    ping = fn _state ->
+      send(parent, {:pinging, self()})
+
+      receive do
+        :pong -> {:ok, :state}
+      end
+    end
+
+    {:ok, agent} = A.start_link([{:ok, :state}, ping] ++ List.duplicate({:ok, :state}, 20))
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), idle_interval: 50)
+
+    assert_receive {:pinging, conn}
+
+    assert [%{source: {:pool, _}, ready_conn_count: 1, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+
+    send(conn, :pong)
+
+    poll(fn ->
+      assert [%{source: {:pool, _}, ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+  end
+
   test "a proxy whose client disconnected the connection holds no connection" do
     err = RuntimeError.exception("oops")
 

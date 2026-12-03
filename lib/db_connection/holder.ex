@@ -238,6 +238,26 @@ defmodule DBConnection.Holder do
       end
   end
 
+  @spec connection_alive?(t | (pool_ref :: any)) :: boolean
+  def connection_alive?(pool_ref(holder: holder)), do: connection_alive?(holder)
+
+  def connection_alive?(holder) do
+    holder |> :ets.lookup_element(:conn, conn(:connection) + 1) |> Process.alive?()
+  rescue
+    ArgumentError -> false
+  end
+
+  @spec checked_out_owners(pid) :: [pid]
+  def checked_out_owners(pool) do
+    for holder <- :ets.all(),
+        :ets.info(holder, :name) == __MODULE__,
+        :ets.info(holder, :heir) == pool,
+        owner = :ets.info(holder, :owner),
+        is_pid(owner) and owner != pool,
+        connection_alive?(holder),
+        do: owner
+  end
+
   @spec handle_deadline(t, reference) :: boolean
   def handle_deadline(holder, deadline) do
     :ets.lookup_element(holder, :conn, conn(:deadline) + 1)

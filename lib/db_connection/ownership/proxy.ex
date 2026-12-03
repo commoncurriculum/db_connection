@@ -10,18 +10,41 @@ defmodule DBConnection.Ownership.Proxy do
   @queue_target 50
   @queue_interval 1000
 
-  def start_link({caller, pool, %DBConnection.SensitiveData{data: pool_opts}}) do
-    GenServer.start_link(__MODULE__, {caller, pool, pool_opts}, [])
+  def start_link({caller, pool, metrics, %DBConnection.SensitiveData{data: pool_opts}}) do
+    GenServer.start_link(__MODULE__, {caller, pool, metrics, pool_opts}, [])
   end
 
   def stop(proxy, caller) do
     GenServer.cast(proxy, {:stop, caller})
   end
 
+  def new_metrics, do: :atomics.new(2, signed: false)
+
+  def connection_metrics(proxy, metrics, connected?) do
+    in_use? = :atomics.get(metrics, 1) == 1
+    connection_metrics(proxy, connected?, in_use?, :atomics.get(metrics, 2))
+  end
+
+  defp connection_metrics(proxy, connected?, in_use?, checkout_queue_length) do
+    {ready_conn_count, checked_out_conn_count} =
+      case {connected?, in_use?} do
+        {false, _} -> {0, 0}
+        {true, false} -> {1, 0}
+        {true, true} -> {0, 1}
+      end
+
+    %{
+      source: {:proxy, proxy},
+      ready_conn_count: ready_conn_count,
+      checked_out_conn_count: checked_out_conn_count,
+      checkout_queue_length: checkout_queue_length
+    }
+  end
+
   # Callbacks
 
   @impl true
-  def init({caller, pool, pool_opts}) do
+  def init({caller, pool, metrics, pool_opts}) do
     pool_opts =
       pool_opts
       |> Keyword.put(:timeout, :infinity)
@@ -45,6 +68,7 @@ defmodule DBConnection.Ownership.Proxy do
       owner: {caller, owner_ref},
       pool: pool,
       pool_ref: nil,
+      metrics: metrics,
       pool_opts: pool_opts,
       queue: :queue.new(),
       mod: nil,
@@ -95,7 +119,7 @@ defmodule DBConnection.Ownership.Proxy do
 
   def handle_info({:timeout, poll, time}, %{poll: poll} = state) do
     state = timeout(time, state)
-    {:noreply, start_poll(time, state)}
+    {:noreply, start_poll(time, publish(state))}
   end
 
   def handle_info(
@@ -145,7 +169,7 @@ defmodule DBConnection.Ownership.Proxy do
     if queue? do
       %{queue: queue} = state
       queue = :queue.in({now, from}, queue)
-      {:noreply, %{state | queue: queue}}
+      {:noreply, publish(%{state | queue: queue})}
     else
       message = "connection not available and queuing is disabled"
       err = DBConnection.ConnectionError.exception(message)
@@ -189,28 +213,22 @@ defmodule DBConnection.Ownership.Proxy do
   end
 
   @impl true
-  def handle_call(
-        :get_connection_metrics,
-        _,
-        %{queue: queue, holder: holder, client: client} = state
-      ) do
-    connection_metrics = %{
-      source: {:proxy, self()},
-      ready_conn_count:
-        if is_nil(holder) or not is_nil(client) do
-          0
-        else
-          1
-        end,
-      checkout_queue_length: :queue.len(queue)
-    }
+  def handle_call(:get_connection_metrics, _, state) do
+    %{queue: queue, holder: holder, client: client, pool_ref: pool_ref} = state
+    connected? = holder != nil and Holder.connection_alive?(pool_ref)
+    metrics = connection_metrics(self(), connected?, client != nil, :queue.len(queue))
+    {:reply, metrics, state}
+  end
 
-    {:reply, connection_metrics, state}
+  defp publish(%{metrics: metrics, client: client, queue: queue} = state) do
+    :atomics.put(metrics, 1, if(client, do: 1, else: 0))
+    :atomics.put(metrics, 2, :queue.len(queue))
+    state
   end
 
   defp checkout({pid, ref} = from, %{holder: holder} = state) do
     if Holder.handle_checkout(holder, from, ref, nil) do
-      {:noreply, %{state | client: {pid, ref, pruned_stacktrace(pid)}}}
+      {:noreply, publish(%{state | client: {pid, ref, pruned_stacktrace(pid)}})}
     else
       next(state)
     end
@@ -226,7 +244,7 @@ defmodule DBConnection.Ownership.Proxy do
         checkout(from, %{state | queue: queue})
 
       {:empty, queue} ->
-        {:noreply, %{state | queue: queue}}
+        {:noreply, publish(%{state | queue: queue})}
     end
   end
 

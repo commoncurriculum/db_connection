@@ -43,18 +43,20 @@ defmodule DBConnection.ConnectionPool do
     GenServer.call(pool, :get_connection_metrics, :infinity)
   end
 
+  @doc false
+  @spec connection_metrics(GenServer.server()) ::
+          {DBConnection.Pool.connection_metrics(), checked_out_owners :: [pid]}
+  def connection_metrics(pool) do
+    GenServer.call(pool, :connection_metrics, :infinity)
+  end
+
   ## GenServer api
 
   @impl GenServer
   def init({mod, opts}) do
     Process.flag(:trap_exit, true)
     DBConnection.register_as_pool(mod, opts[:label])
-
-    :telemetry.execute(
-      [:db_connection, :pool, :init],
-      %{pool_size: Keyword.get(opts, :pool_size, 1)},
-      %{pool: self(), label: opts[:label], connection_module: mod}
-    )
+    DBConnection.emit_pool_init(__MODULE__, mod, opts)
 
     queue = :ets.new(__MODULE__.Queue, [:protected, :ordered_set, decentralized_counters: true])
 
@@ -98,23 +100,13 @@ defmodule DBConnection.ConnectionPool do
   end
 
   @impl GenServer
-  def handle_call(:get_connection_metrics, _from, {status, queue, _, _} = state) do
-    {ready_conn_count, checkout_queue_length} =
-      case status do
-        :busy ->
-          {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
-
-        :ready ->
-          {:ets.select_count(queue, [{{{:_, :_}}, [], [true]}]), 0}
-      end
-
-    metrics = %{
-      source: {:pool, self()},
-      ready_conn_count: ready_conn_count,
-      checkout_queue_length: checkout_queue_length
-    }
-
+  def handle_call(:get_connection_metrics, _from, state) do
+    {metrics, _checked_out_owners} = pool_metrics(state)
     {:reply, [metrics], state}
+  end
+
+  def handle_call(:connection_metrics, _from, state) do
+    {:reply, pool_metrics(state), state}
   end
 
   def handle_call({:disconnect_all, interval}, _from, {type, queue, codel, ts}) do
@@ -249,6 +241,29 @@ defmodule DBConnection.ConnectionPool do
     end
 
     :ok
+  end
+
+  defp pool_metrics({status, queue, _, _}) do
+    {ready_conn_count, checkout_queue_length} =
+      case status do
+        :busy ->
+          {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
+
+        :ready ->
+          ready = :ets.select(queue, [{{{:_, :"$1"}}, [], [:"$1"]}])
+          {Enum.count(ready, &Holder.connection_alive?/1), 0}
+      end
+
+    checked_out_owners = Holder.checked_out_owners(self())
+
+    metrics = %{
+      source: {:pool, self()},
+      ready_conn_count: ready_conn_count,
+      checked_out_conn_count: length(checked_out_owners),
+      checkout_queue_length: checkout_queue_length
+    }
+
+    {metrics, checked_out_owners}
   end
 
   defp drop_idle(past_in_native, limit, status, queue, codel, ts) do

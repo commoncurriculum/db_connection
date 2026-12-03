@@ -168,4 +168,324 @@ defmodule TestPoolMetrics do
              handle_execute: [%Q{}, [:client], _, :state]
            ] = A.record(agent)
   end
+
+  test "counts checked out connections until they are checked in" do
+    stack = [
+      {:ok, :state},
+      fn _, _, _, _ ->
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert P.execute(pool, %Q{}, [:client])
+      end)
+
+    poll(fn ->
+      assert [%{ready_conn_count: 0, checked_out_conn_count: 1}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+
+    send(query, :continue)
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+  end
+
+  test "counts only the connections checked out of itself" do
+    parent = self()
+
+    hold = fn _, _, _, _ ->
+      send(parent, :executing)
+
+      receive do
+        :continue -> {:ok, %Q{}, %R{}, :state}
+      end
+    end
+
+    {:ok, agent} = A.start_link([{:ok, :state}, {:ok, :state}, hold])
+    {:ok, busy_pool} = P.start_link(agent: agent, parent: self())
+    {:ok, idle_pool} = P.start_link(agent: agent, parent: self())
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(busy_pool)
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(idle_pool)
+    end)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert P.execute(busy_pool, %Q{}, [:client])
+      end)
+
+    assert_receive :executing
+
+    assert [%{ready_conn_count: 0, checked_out_conn_count: 1}] =
+             DBConnection.get_connection_metrics(busy_pool)
+
+    assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(idle_pool)
+
+    send(query, :continue)
+  end
+
+  test "does not count a disconnected connection as checked out" do
+    err = RuntimeError.exception("oops")
+    parent = self()
+
+    stack = [
+      {:ok, :state},
+      {:disconnect, err, :discon},
+      :ok,
+      fn _opts ->
+        send(parent, {:reconnecting, self()})
+
+        receive do
+          :connect -> {:ok, :reconnected}
+        end
+      end
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), backoff_min: 10)
+
+    assert {:error, ^err} = P.execute(pool, %Q{}, [:client])
+    assert_receive {:reconnecting, conn}
+
+    assert [%{ready_conn_count: 0, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(pool)
+
+    send(conn, :connect)
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+  end
+
+  test "stops counting a connection whose client exits while holding it" do
+    parent = self()
+
+    stack = [
+      {:ok, :state},
+      fn _, _, _, _ ->
+        send(parent, :executing)
+        Process.sleep(:infinity)
+      end,
+      :ok,
+      {:ok, :reconnected}
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), backoff_min: 10)
+
+    query =
+      spawn(fn ->
+        Process.put(:agent, agent)
+        P.execute(pool, %Q{}, [:client])
+      end)
+
+    assert_receive :executing
+
+    assert [%{checked_out_conn_count: 1}] = DBConnection.get_connection_metrics(pool)
+
+    Process.exit(query, :kill)
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+  end
+
+  test "stops counting a connection whose checkout times out" do
+    parent = self()
+
+    stack = [
+      {:ok, :state},
+      fn _, _, _, _ ->
+        send(parent, :executing)
+
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end,
+      :ok,
+      {:ok, :reconnected}
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), backoff_min: 10)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        P.execute(pool, %Q{}, [:client], timeout: 50)
+        send(parent, :done)
+      end)
+
+    assert_receive :executing
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+
+    send(query, :continue)
+    assert_receive :done
+  end
+
+  test "does not count a connection whose process exited while it was checked out" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connected, self()})
+      {:ok, :state}
+    end
+
+    stack = [
+      connect,
+      fn _, _, _, _ ->
+        send(parent, :executing)
+
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end,
+      connect
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    assert_receive {:connected, conn}
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert P.execute(pool, %Q{}, [:client])
+        send(parent, :done)
+      end)
+
+    assert_receive :executing
+    Process.exit(conn, :kill)
+    assert_receive {:connected, _}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+
+    send(query, :continue)
+    assert_receive :done
+
+    assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+             DBConnection.get_connection_metrics(pool)
+  end
+
+  test "does not count an idle connection whose process exited" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connected, self()})
+      {:ok, :state}
+    end
+
+    {:ok, agent} = A.start_link([connect, connect])
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    assert_receive {:connected, conn}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1}] = DBConnection.get_connection_metrics(pool)
+    end)
+
+    Process.exit(conn, :kill)
+    assert_receive {:connected, _}
+
+    poll(fn ->
+      assert [%{ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool)
+    end)
+  end
+
+  test "the pool reports itself once, with DBConnection.ConnectionPool to read it" do
+    test = self()
+    label = {:connection_pool_init, make_ref()}
+
+    :telemetry.attach(
+      label,
+      [:db_connection, :pool, :init],
+      fn _, measurements, metadata, _ ->
+        if metadata.label == label, do: send(test, {:pool_init, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(label) end)
+
+    {:ok, agent} = A.start_link([{:ok, :state}])
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), label: label)
+
+    assert_receive {:pool_init, %{pool_size: 1},
+                    %{
+                      pool: ^pool,
+                      pool_module: DBConnection.ConnectionPool,
+                      label: ^label,
+                      connection_module: TestConnection
+                    }}
+
+    refute_received {:pool_init, _, _}
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 1}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.ConnectionPool)
+    end)
+  end
+
+  test "a read naming DBConnection.Ownership as the pool reads the connection pool" do
+    stack = [
+      {:ok, :state},
+      fn _, _, _, _ ->
+        receive do
+          :continue -> {:ok, %Q{}, %R{}, :state}
+        end
+      end
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, parent: self())
+    ref = Process.monitor(pool)
+
+    query =
+      spawn_link(fn ->
+        Process.put(:agent, agent)
+        assert {:ok, %Q{}, %R{}} = P.execute(pool, %Q{}, [:client])
+      end)
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 0, checked_out_conn_count: 1}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+
+    send(query, :continue)
+
+    poll(fn ->
+      assert [%{source: {:pool, ^pool}, ready_conn_count: 1, checked_out_conn_count: 0}] =
+               DBConnection.get_connection_metrics(pool, pool: DBConnection.Ownership)
+    end)
+
+    refute_received {:DOWN, ^ref, _, _, _}
+  end
 end

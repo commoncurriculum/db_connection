@@ -668,9 +668,11 @@ defmodule DBConnection do
 
   Metadata: `:pool`, `:label` and `:connection_module`, as in the checkout event.
 
-  A `[:db_connection, :pool, :init]` event is published when a
-  `DBConnection.ConnectionPool` starts, from the pool process. A handler can keep the pool
-  to read `DBConnection.get_connection_metrics/2` from it until the pool exits.
+  A `[:db_connection, :pool, :init]` event is published once when a pool starts, from the
+  pool process. A handler can keep the pool to read its metrics with
+  `DBConnection.get_connection_metrics(pool, pool: pool_module)` until the pool exits.
+  Under `DBConnection.Ownership` the ownership manager publishes it, and the connection
+  pool the manager starts does not, so the metrics read include the ownership proxies.
 
   Measurements:
 
@@ -679,6 +681,9 @@ defmodule DBConnection do
   Metadata:
 
     * `:pool` - The pool's pid
+
+    * `:pool_module` - The module to read the pool's metrics with: `DBConnection.ConnectionPool`,
+      or `DBConnection.Ownership` when the ownership manager publishes the event
 
     * `:label` - The pool's `:label` start option, or `nil`
 
@@ -1393,6 +1398,22 @@ defmodule DBConnection do
     Process.put(@pool_identity_key, {label, conn_module})
   end
 
+  @doc false
+  def emit_pool_init(pool_module, conn_module, opts) do
+    if Keyword.get(opts, :pool, DBConnection.ConnectionPool) == pool_module do
+      :telemetry.execute(
+        [:db_connection, :pool, :init],
+        %{pool_size: Keyword.get(opts, :pool_size, 1)},
+        %{
+          pool: self(),
+          pool_module: pool_module,
+          label: opts[:label],
+          connection_module: conn_module
+        }
+      )
+    end
+  end
+
   @doc """
   Returns the connection module used by the given connection pool.
 
@@ -1413,9 +1434,29 @@ defmodule DBConnection do
       [%{
         source: {:pool | :proxy, pid()},
         ready_conn_count: non_neg_integer(),
+        checked_out_conn_count: non_neg_integer(),
         checkout_queue_length: non_neg_integer()
       }]
 
+  There is one row for the pool and, with `DBConnection.Ownership`, one row for
+  each ownership proxy:
+
+    * `:ready_conn_count` - connections waiting to be checked out
+
+    * `:checked_out_conn_count` - connections handed to a client and not yet
+      given back
+
+    * `:checkout_queue_length` - checkouts waiting for a connection
+
+  A connection an ownership proxy holds is counted in the proxy's row only:
+  as ready while no client uses it and as checked out while one does. A
+  connection whose process has exited is not counted. Which connections are
+  connected, and which proxy holds each, is read from the connection pool at
+  one instant, so summing `:ready_conn_count` and `:checked_out_conn_count`
+  across the rows never exceeds the pool size. Under `DBConnection.Ownership`
+  the read does not wait on the ownership proxies: whether a proxy's client
+  is using its connection, and the proxy's `:checkout_queue_length`, are the
+  values the proxy last recorded.
   """
   @spec get_connection_metrics(conn, Keyword.t()) :: [DBConnection.Pool.connection_metrics()]
 

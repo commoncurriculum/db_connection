@@ -411,6 +411,7 @@ defmodule AfterConnectTest do
 
     after_connect = fn conn ->
       send(parent, {:after_connect, self()})
+      receive do: (:monitored -> :ok)
       _ = Process.put(:agent, agent)
 
       case P.execute(conn, %Q{}, [:after_connect]) do
@@ -427,6 +428,7 @@ defmodule AfterConnectTest do
 
              assert_receive {:after_connect, task}
              ref = Process.monitor(task)
+             send(task, :monitored)
              assert_receive {:DOWN, ^ref, _, _, {%RuntimeError{}, _}}
            end) =~ secret
   end

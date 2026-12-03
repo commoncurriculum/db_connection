@@ -1,4 +1,6 @@
 defmodule TestIdle do
+  import TestHelpers
+
   use ExUnit.Case, async: true
 
   alias TestPool, as: P
@@ -113,8 +115,10 @@ defmodule TestIdle do
       end,
       fn _ ->
         send(parent, {:pong, self(), System.system_time(:millisecond)})
-        assert_receive {:continue, ^parent}
-        {:ok, :state}
+
+        receive do
+          {:continue, ^parent} -> {:ok, :state}
+        end
       end,
       {:idle, :state},
       {:idle, :state},
@@ -144,13 +148,22 @@ defmodule TestIdle do
     # that will lead to many false positives in test runs
     # unless idle_limit is 1.
 
-    assert_receive {:pong, ^conn1, time1}
-    assert_receive {:pong, ^conn2, time2} when limit == 2 or time2 > time1
-    assert_receive {:pong, ^conn1, time3} when limit == 2 or time3 > time2
-    assert_receive {:pong, ^conn2, time4} when limit == 2 or time4 > time3
+    pongs =
+      for _ <- 1..4 do
+        assert_receive {:pong, conn, time}
+        {conn, time}
+      end
 
-    send(conn1, {:continue, self()})
-    send(conn2, {:continue, self()})
+    case limit do
+      1 ->
+        assert [{first, time1}, {second, time2}, {third, time3}, {fourth, time4}] = pongs
+        assert Enum.sort([first, second]) == Enum.sort([conn1, conn2])
+        assert {third, fourth} == {first, second}
+        assert time1 < time2 and time2 < time3 and time3 < time4
+
+      2 ->
+        assert pongs |> Enum.map(&elem(&1, 0)) |> Enum.frequencies() == %{conn1 => 2, conn2 => 2}
+    end
 
     task1 =
       Task.async(fn ->
@@ -164,6 +177,13 @@ defmodule TestIdle do
         P.run(pool, fn _ -> assert_receive :done end)
       end)
 
+    poll(fn ->
+      assert [%{source: {:pool, _}, checkout_queue_length: 2} | _] =
+               P.get_connection_metrics(pool)
+    end)
+
+    send(conn1, {:continue, self()})
+    send(conn2, {:continue, self()})
     send(task1.pid, :done)
     send(task2.pid, :done)
     assert_receive {:pong, ^conn1}

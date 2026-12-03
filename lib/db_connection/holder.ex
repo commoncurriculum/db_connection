@@ -55,11 +55,8 @@ defmodule DBConnection.Holder do
   def update(pool, ref, mod, state, connected_at \\ System.monotonic_time(), identity \\ nil) do
     holder = new(pool, ref, mod, state, connected_at, identity)
 
-    try do
-      :ets.give_away(holder, pool, {:checkin, ref, System.monotonic_time()})
+    with :ok <- give_back(holder, pool, ref) do
       {:ok, holder}
-    rescue
-      ArgumentError -> :error
     end
   end
 
@@ -254,20 +251,23 @@ defmodule DBConnection.Holder do
         :ets.info(holder, :heir) == pool,
         owner = :ets.info(holder, :owner),
         is_pid(owner),
-        conn(connection: connection, lock: lock, status: :ok) <- lookup_conn(holder),
+        conn(connection: connection) = conn <- lookup_conn(holder),
         Process.alive?(connection),
         reduce: {0, []} do
       {ready, owners} ->
-        # The pool owns a holder with a lock when its client exited holding it, until the
-        # pool disconnects it. The connection owns its holder while it pings.
-        cond do
-          owner == pool and lock == nil -> {ready + 1, owners}
-          owner == connection -> {ready + 1, owners}
-          owner == pool -> {ready, owners}
-          true -> {ready, [owner | owners]}
+        case holder_use(owner, pool, conn) do
+          :ready -> {ready + 1, owners}
+          :checked_out -> {ready, [owner | owners]}
+          :disconnecting -> {ready, owners}
         end
     end
   end
+
+  defp holder_use(pool, pool, conn(lock: nil, status: :ok)), do: :ready
+  defp holder_use(pool, pool, _client_exited_or_disconnected), do: :disconnecting
+  defp holder_use(connection, _pool, conn(connection: connection)), do: :ready
+  defp holder_use(_client, _pool, conn(status: :error)), do: :disconnecting
+  defp holder_use(_client, _pool, _conn), do: :checked_out
 
   defp lookup_conn(holder) do
     :ets.lookup(holder, :conn)
@@ -305,6 +305,10 @@ defmodule DBConnection.Holder do
   @spec checkin_pinged(t, pid, reference, term) :: :ok | :error
   def checkin_pinged(holder, pool, ref, state) do
     :ets.update_element(holder, :conn, {conn(:state) + 1, state})
+    give_back(holder, pool, ref)
+  end
+
+  defp give_back(holder, pool, ref) do
     :ets.give_away(holder, pool, {:checkin, ref, System.monotonic_time()})
     :ok
   rescue

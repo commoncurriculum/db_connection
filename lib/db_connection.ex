@@ -1441,7 +1441,9 @@ defmodule DBConnection do
   There is one row for the pool and, with `DBConnection.Ownership`, one row for
   each ownership proxy:
 
-    * `:ready_conn_count` - connections waiting to be checked out
+    * `:ready_conn_count` - connections waiting to be checked out, including
+      a connection the pool is pinging and one given back that the pool has
+      not taken in yet
 
     * `:checked_out_conn_count` - connections handed to a client and not yet
       given back
@@ -1450,10 +1452,13 @@ defmodule DBConnection do
 
   A connection an ownership proxy holds is counted in the proxy's row only:
   as ready while no client uses it and as checked out while one does. A
-  connection whose process has exited is not counted. Which connections are
-  connected, and which proxy holds each, is read from the connection pool at
-  one instant, so summing `:ready_conn_count` and `:checked_out_conn_count`
-  across the rows never exceeds the pool size. Under `DBConnection.Ownership`
+  connection whose process has exited, or that is connecting, running
+  `:after_connect` or being disconnected, is not counted. Which connections
+  are connected, and which proxy holds each, is read from the connection pool
+  at one instant, so each other connection is counted once: summing
+  `:ready_conn_count` and `:checked_out_conn_count` across the rows never
+  exceeds the pool size, and equals it while every connection is connected
+  and none is being disconnected. Under `DBConnection.Ownership`
   the read does not wait on the ownership proxies: whether a proxy's client
   is using its connection, and the proxy's `:checkout_queue_length`, are the
   values the proxy last recorded.

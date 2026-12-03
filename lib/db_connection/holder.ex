@@ -55,11 +55,8 @@ defmodule DBConnection.Holder do
   def update(pool, ref, mod, state, connected_at \\ System.monotonic_time(), identity \\ nil) do
     holder = new(pool, ref, mod, state, connected_at, identity)
 
-    try do
-      :ets.give_away(holder, pool, {:checkin, ref, System.monotonic_time()})
+    with :ok <- give_back(holder, pool, ref) do
       {:ok, holder}
-    rescue
-      ArgumentError -> :error
     end
   end
 
@@ -247,15 +244,35 @@ defmodule DBConnection.Holder do
     ArgumentError -> false
   end
 
-  @spec checked_out_owners(pid) :: [pid]
-  def checked_out_owners(pool) do
+  @spec ready_and_checked_out(pid) :: {ready :: non_neg_integer, checked_out_owners :: [pid]}
+  def ready_and_checked_out(pool) do
     for holder <- :ets.all(),
         :ets.info(holder, :name) == __MODULE__,
         :ets.info(holder, :heir) == pool,
         owner = :ets.info(holder, :owner),
-        is_pid(owner) and owner != pool,
-        connection_alive?(holder),
-        do: owner
+        is_pid(owner),
+        conn(connection: connection) = conn <- lookup_conn(holder),
+        Process.alive?(connection),
+        reduce: {0, []} do
+      {ready, owners} ->
+        case holder_use(owner, pool, conn) do
+          :ready -> {ready + 1, owners}
+          :checked_out -> {ready, [owner | owners]}
+          :disconnecting -> {ready, owners}
+        end
+    end
+  end
+
+  defp holder_use(pool, pool, conn(lock: nil, status: :ok)), do: :ready
+  defp holder_use(pool, pool, _client_exited_or_disconnected), do: :disconnecting
+  defp holder_use(connection, _pool, conn(connection: connection)), do: :ready
+  defp holder_use(_client, _pool, conn(status: :error)), do: :disconnecting
+  defp holder_use(_client, _pool, _conn), do: :checked_out
+
+  defp lookup_conn(holder) do
+    :ets.lookup(holder, :conn)
+  rescue
+    ArgumentError -> []
   end
 
   @spec handle_deadline(t, reference) :: boolean
@@ -276,9 +293,26 @@ defmodule DBConnection.Holder do
       raise ArgumentError, no_holder(holder, nil)
   else
     [conn(connection: conn, state: state)] ->
-      DBConnection.Connection.ping({conn, holder}, state)
-      :ets.delete(holder)
+      try do
+        :ets.give_away(holder, conn, {:ping, state})
+      rescue
+        ArgumentError -> :ets.delete(holder)
+      end
+
       true
+  end
+
+  @spec checkin_pinged(t, pid, reference, term) :: :ok | :error
+  def checkin_pinged(holder, pool, ref, state) do
+    :ets.update_element(holder, :conn, {conn(:state) + 1, state})
+    give_back(holder, pool, ref)
+  end
+
+  defp give_back(holder, pool, ref) do
+    :ets.give_away(holder, pool, {:checkin, ref, System.monotonic_time()})
+    :ok
+  rescue
+    ArgumentError -> :error
   end
 
   @spec handle_disconnect(t, Exception.t()) :: boolean

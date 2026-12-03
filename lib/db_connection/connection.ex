@@ -36,11 +36,6 @@ defmodule DBConnection.Connection do
     :gen_statem.cast(pid, {:stop, ref, err, state})
   end
 
-  @doc false
-  def ping({pid, ref}, state) do
-    :gen_statem.cast(pid, {:ping, ref, state})
-  end
-
   ## gen_statem API
 
   @doc false
@@ -190,12 +185,21 @@ defmodule DBConnection.Connection do
     {:keep_state, s, {:next_event, :internal, {:connect, :backoff}}}
   end
 
-  def handle_event(:cast, {:ping, ref, state}, :no_state, %{client: {ref, :pool}, mod: mod} = s) do
+  def handle_event(
+        :info,
+        {:"ETS-TRANSFER", holder, _pool, {:ping, state}},
+        :no_state,
+        %{client: {holder, :pool}, mod: mod, pool: pool, tag: tag} = s
+      ) do
     case apply(mod, :ping, [state]) do
       {:ok, state} ->
-        pool_update(state, s)
+        case Holder.checkin_pinged(holder, pool, tag, state) do
+          :ok -> {:keep_state, %{s | state: state}, :hibernate}
+          :error -> {:stop, {:shutdown, :no_more_pool}, %{s | state: state}}
+        end
 
       {:disconnect, err, state} ->
+        Holder.delete(holder)
         {:keep_state, %{s | state: state}, {:next_event, :internal, {:disconnect, {:log, err}}}}
     end
   end

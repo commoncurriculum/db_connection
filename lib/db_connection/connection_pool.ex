@@ -244,17 +244,13 @@ defmodule DBConnection.ConnectionPool do
   end
 
   defp pool_metrics({status, queue, _, _}) do
-    {ready_conn_count, checkout_queue_length} =
+    checkout_queue_length =
       case status do
-        :busy ->
-          {0, :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])}
-
-        :ready ->
-          ready = :ets.select(queue, [{{{:_, :"$1"}}, [], [:"$1"]}])
-          {Enum.count(ready, &Holder.connection_alive?/1), 0}
+        :busy -> :ets.select_count(queue, [{{{:_, :_, :_}}, [], [true]}])
+        :ready -> 0
       end
 
-    checked_out_owners = Holder.checked_out_owners(self())
+    {ready_conn_count, checked_out_owners} = Holder.ready_and_checked_out(self())
 
     metrics = %{
       source: {:pool, self()},

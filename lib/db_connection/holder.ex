@@ -247,15 +247,32 @@ defmodule DBConnection.Holder do
     ArgumentError -> false
   end
 
-  @spec checked_out_owners(pid) :: [pid]
-  def checked_out_owners(pool) do
+  @spec ready_and_checked_out(pid) :: {ready :: non_neg_integer, checked_out_owners :: [pid]}
+  def ready_and_checked_out(pool) do
     for holder <- :ets.all(),
         :ets.info(holder, :name) == __MODULE__,
         :ets.info(holder, :heir) == pool,
         owner = :ets.info(holder, :owner),
-        is_pid(owner) and owner != pool,
-        connection_alive?(holder),
-        do: owner
+        is_pid(owner),
+        conn(connection: connection, lock: lock, status: :ok) <- lookup_conn(holder),
+        Process.alive?(connection),
+        reduce: {0, []} do
+      {ready, owners} ->
+        # The pool owns a holder with a lock when its client exited holding it, until the
+        # pool disconnects it. The connection owns its holder while it pings.
+        cond do
+          owner == pool and lock == nil -> {ready + 1, owners}
+          owner == connection -> {ready + 1, owners}
+          owner == pool -> {ready, owners}
+          true -> {ready, [owner | owners]}
+        end
+    end
+  end
+
+  defp lookup_conn(holder) do
+    :ets.lookup(holder, :conn)
+  rescue
+    ArgumentError -> []
   end
 
   @spec handle_deadline(t, reference) :: boolean
@@ -276,9 +293,22 @@ defmodule DBConnection.Holder do
       raise ArgumentError, no_holder(holder, nil)
   else
     [conn(connection: conn, state: state)] ->
-      DBConnection.Connection.ping({conn, holder}, state)
-      :ets.delete(holder)
+      try do
+        :ets.give_away(holder, conn, {:ping, state})
+      rescue
+        ArgumentError -> :ets.delete(holder)
+      end
+
       true
+  end
+
+  @spec checkin_pinged(t, pid, reference, term) :: :ok | :error
+  def checkin_pinged(holder, pool, ref, state) do
+    :ets.update_element(holder, :conn, {conn(:state) + 1, state})
+    :ets.give_away(holder, pool, {:checkin, ref, System.monotonic_time()})
+    :ok
+  rescue
+    ArgumentError -> :error
   end
 
   @spec handle_disconnect(t, Exception.t()) :: boolean
